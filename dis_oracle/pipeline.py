@@ -57,8 +57,7 @@ def validate_manifest(manifest, at):
         elif core in ("maya", "shakuna", "slavic", "name_grids"):
             audited_inputs.validate_config(core, config)
             # Reported observations must already exist when the cycle is registered.
-            observed = ([config["observation"]["observed_at"]] if core == "shakuna" else
-                        [r["returned_at"] for r in config["rounds"]] if core == "slavic" else [])
+            observed = audited_inputs.observation_times(core, config)
             if any(timestamp(t) > min(timestamp(at), timestamp(manifest["event"]["cutoff_at"])) for t in observed):
                 raise ContractError("reported observation is after registration/fact cutoff")
         elif core == "rune":

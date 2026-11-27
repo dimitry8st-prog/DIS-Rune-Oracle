@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import date
 from unicodedata import name as unicode_name
 from ..contracts import ContractError, digest, now_iso, shape, text, timestamp
+from . import slavic_runes
 from .mechanics_store import integer
 
 SIGNS = ("Imix", "Ik'", "Ak'b'al", "K'an", "Chikchan", "Kimi", "Manik'", "Lamat", "Muluk", "Ok",
@@ -107,6 +108,10 @@ def validate_config(core, config):
             text(value, f"observation.{field}")
         _observation_timestamp(observation["observed_at"], "observation.observed_at")
     elif core == "slavic":
+        if isinstance(config, dict) and config.get("mode") == slavic_runes.MODE:
+            slavic_runes.validate_config(config)
+            _observation_timestamp(config["received_at"], "received_at")
+            return
         shape(config, ("mode", "regional_variant", "protocol_ref", "participants", "items", "song_order", "return_policy", "rounds", "completion"))
         if config["mode"] != "manual_observation":
             raise ContractError("Slavic historical/digital draw is unavailable without a verified regional protocol/corpus")
@@ -158,12 +163,25 @@ def validate_config(core, config):
     else:raise ContractError("unknown audited input core")
 
 
+def observation_times(core, config):
+    """Return the timestamps of supplied observations in a validated configuration."""
+    if core == "shakuna":
+        return [config["observation"]["observed_at"]]
+    if core == "slavic":
+        if config["mode"] == slavic_runes.MODE:
+            return [config["received_at"]]
+        return [round_["returned_at"] for round_ in config["rounds"]]
+    return []
+
+
 def card(core, event_id, config):
     text(event_id, "event_id");validate_config(core, config)
     inputs={"event_id":event_id, **deepcopy(config)}
     status="ABSTAIN"
     raw={"generated_at":now_iso(), "source_verification":SOURCE_STATUS,
          "interpretation_status":"ABSTAIN", "corpus_status":"UNAVAILABLE", "forecast_status":"NOT_ASSIGNED"}
+    protocol_version = core + "-audited-input-v1"
+    interpretation = "Conditional calculation or reported observations only; no verified historical interpretation or forecast."
     if core == "maya":
         raw.update(calendar_model=maya_model(config['year'],config['month'],config['day']),
                    assumptions={"correlation_jdn":584283,"long_count_zero":"4 Ajaw (conditional anchor)",
@@ -186,6 +204,16 @@ def card(core, event_id, config):
         raw.update(observation=deepcopy(config['observation']), procedure_status="OBSERVATION_RECORDED",
                    observation_evidence_status="USER_DECLARED_NOT_AUTHENTICATED", matched_rules=[])
         reason="NO_SOURCE_VERIFIED_RULE_CORPUS"
+    elif config["mode"] == slavic_runes.MODE:
+        rune = config["rune"]
+        protocol_version = slavic_runes.PROFILE
+        interpretation = f"{rune}. {slavic_runes.THEMES[rune]}"
+        raw.update(rune=rune, profile=slavic_runes.PROFILE, source=slavic_runes.SOURCE,
+                   source_verification="MODERN_AUTHOR_SOURCE",
+                   selection_verification="DECLARED_NOT_AUTHENTICATED",
+                   corpus_status="MODERN_AUTHOR_CATALOGUE",
+                   procedure_status="SYMBOL_RECORDED", interpretation_status="AUTHOR_SYMBOLIC_READING")
+        reason = "AUTHOR_SYMBOLIC_READING_WITHOUT_FORECAST"
     else:
         missing_evidence = [row["song_id"] for row in config["rounds"] if "evidence_ref" not in row]
         raw.update(observed_rounds=deepcopy(config['rounds']),completion=config['completion'],
@@ -194,6 +222,6 @@ def card(core, event_id, config):
                    observation_evidence_status="INCOMPLETE" if missing_evidence else "USER_DECLARED_NOT_AUTHENTICATED",
                    songs_missing_observation_evidence=missing_evidence)
         reason="REGIONAL_PROTOCOL_AND_SONG_CORPUS_UNVERIFIED"
-    return {"core_id":core,"status":status,"reason":reason,"protocol_version":core+"-audited-input-v1",
+    return {"core_id":core,"status":status,"reason":reason,"protocol_version":protocol_version,
             "inputs":inputs,"input_hash":digest(inputs),"raw_result":raw,
-            "interpretation":"Conditional calculation or reported observations only; no verified historical interpretation or forecast.","claims":[]}
+            "interpretation":interpretation,"claims":[]}
