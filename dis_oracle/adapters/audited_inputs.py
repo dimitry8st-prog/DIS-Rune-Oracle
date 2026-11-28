@@ -1,8 +1,8 @@
 """Deterministic input registries and explicit conditional arithmetic models.
 
-No historical corpus in the Qwen package was independently verified. These
-cards cannot vote. Model profiles opt in to assumptions; they are not certified
-traditional procedures. No code here generates observations or draws lots.
+No historical corpus in the Qwen package was independently verified. Model
+profiles opt in to assumptions. A versioned author profile supports manually
+reviewed scenario claims. No code here generates observations or draws lots.
 """
 from copy import deepcopy
 from datetime import date
@@ -206,14 +206,17 @@ def card(core, event_id, config):
         reason="NO_SOURCE_VERIFIED_RULE_CORPUS"
     elif config["mode"] == slavic_runes.MODE:
         rune = config["rune"]
-        protocol_version = slavic_runes.PROFILE
+        protocol_version = config["profile"]
         interpretation = f"{rune}. {slavic_runes.THEMES[rune]}"
         raw.update(rune=rune, profile=slavic_runes.PROFILE, source=slavic_runes.SOURCE,
                    source_verification="MODERN_AUTHOR_SOURCE",
                    selection_verification="DECLARED_NOT_AUTHENTICATED",
                    corpus_status="MODERN_AUTHOR_CATALOGUE",
                    procedure_status="SYMBOL_RECORDED", interpretation_status="AUTHOR_SYMBOLIC_READING")
-        reason = "AUTHOR_SYMBOLIC_READING_WITHOUT_FORECAST"
+        if protocol_version == slavic_runes.EVENT_PROFILE:
+            status, reason = "OK", ""
+        else:
+            reason = "AUTHOR_SYMBOLIC_READING_WITHOUT_FORECAST"
     else:
         missing_evidence = [row["song_id"] for row in config["rounds"] if "evidence_ref" not in row]
         raw.update(observed_rounds=deepcopy(config['rounds']),completion=config['completion'],

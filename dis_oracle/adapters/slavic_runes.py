@@ -5,6 +5,7 @@ from ..contracts import ContractError, shape, text
 
 MODE = "manual_rune"
 PROFILE = "platov-taranov-slavic-runes-v1"
+EVENT_PROFILE = "platov-taranov-slavic-runes-event-v1"
 SOURCE = "https://ftp.spadok.org.ua/ukraine/history/platov-runy-slavyan.pdf"
 
 # Short readings for reflection, based on the names and themes in the book.
@@ -33,7 +34,7 @@ THEMES = {
 
 def validate_config(config):
     shape(config, ("mode", "profile", "rune", "received_at", "evidence_ref"))
-    if config["mode"] != MODE or config["profile"] != PROFILE:
+    if config["mode"] != MODE or config["profile"] not in (PROFILE, EVENT_PROFILE):
         raise ContractError("use the explicit Platov–Taranov Slavic rune profile")
     text(config["rune"], "rune")
     if config["rune"] not in THEMES:

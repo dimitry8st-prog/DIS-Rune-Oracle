@@ -12,6 +12,7 @@ from dis_oracle.pipeline import Cycle
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIVED = "2025-12-31T23:00:00Z"
+OUTCOME_AT = "2099-01-01T00:00:00Z"
 
 
 def config():
@@ -22,6 +23,18 @@ def config():
         "received_at": RECEIVED,
         "evidence_ref": "SYNTHETIC supplied rune",
     }
+
+
+def event_manifest():
+    manifest = json.loads((ROOT / "examples/audited_cores/manifest.synthetic.json").read_text(encoding="utf-8"))
+    manifest["adapters"] = {"slavic": dict(config(), profile=slavic_runes.EVENT_PROFILE)}
+    manifest["event"].update(event_id="SYNTHETIC-slavic-support", question="Will the project get external support?")
+    axis = manifest["event"]["axes"][0]
+    axis["scenarios"] = [
+        {"scenario_id": "A", "criterion": "A signed external support agreement exists by the deadline."},
+        {"scenario_id": "B", "criterion": "No signed external support agreement exists by the deadline."},
+    ]
+    return manifest
 
 
 class SlavicRunesTests(unittest.TestCase):
@@ -61,5 +74,53 @@ class SlavicRunesTests(unittest.TestCase):
                 self.assertIsNone(comparison["axes"]["target"]["prediction"])
                 chain = cycle.journal.verify()
             with Cycle(directory, "slavic") as cycle:
+                self.assertEqual(digest(cycle.freeze()), digest(original))
+                self.assertEqual(cycle.journal.verify(), chain)
+
+    def test_event_profile_without_reviewed_claim_has_no_vote(self):
+        with TemporaryDirectory() as directory, Cycle(directory, "no-claim") as cycle:
+            started = cycle.start(event_manifest())
+            card, = started["cards"]
+            self.assertEqual(card["status"], "OK")
+            self.assertEqual(card["protocol_version"], slavic_runes.EVENT_PROFILE)
+            self.assertEqual(card["claims"], [])
+            cycle.review({"claims_by_core": {}})
+            axis = cycle.freeze()["frozen"]["comparison"]["axes"]["target"]
+            self.assertIsNone(axis["prediction"])
+            self.assertEqual(axis["comparison_coverage_percent"], 0)
+
+    def test_event_profile_accepts_a_manually_reviewed_scenario_and_freezes_it(self):
+        manifest = event_manifest()
+        with TemporaryDirectory() as directory:
+            with Cycle(directory, "reviewed-claim") as cycle:
+                card, = cycle.start(manifest)["cards"]
+                claim = {
+                    "claim_id": "synthetic-support-A", "type": "FORECAST",
+                    "text": "SYNTHETIC reviewer associates the theme of support with scenario A.",
+                    "source_fragment": "Защита, забота и поддержка.",
+                    "axis_id": "target", "scenario_id": "A", "polarity": "SUPPORT",
+                    "review_status": "ACCEPTED", "reviewed_by": "SYNTHETIC reviewer",
+                    "reviewed_at": card["raw_result"]["generated_at"],
+                }
+                with self.assertRaisesRegex(ContractError, "claim does not match"):
+                    cycle.review({"claims_by_core": {"slavic": [dict(claim, scenario_id="unknown")]}})
+                cycle.review({"claims_by_core": {"slavic": [claim]}})
+                original = cycle.freeze()
+                comparison = original["frozen"]["comparison"]
+                self.assertEqual(set(comparison["cores"]), set(CORES))
+                self.assertEqual(comparison["core_weight"], "0.10")
+                axis = comparison["axes"]["target"]
+                self.assertEqual(axis["prediction"], "A")
+                self.assertEqual(axis["support_percent"], {"A": 10, "B": 0})
+                self.assertEqual(axis["unfilled_percent"], 90)
+                evaluation = cycle.evaluate({
+                    "event_id": manifest["event"]["event_id"], "axis_id": "target",
+                    "scenario_id": "A", "source": "SYNTHETIC outcome", "observed_at": OUTCOME_AT,
+                }, at=OUTCOME_AT)
+                self.assertTrue(evaluation["eligible_prospective"])
+                self.assertEqual(evaluation["error"], 0)
+                chain = cycle.journal.verify()
+
+            with Cycle(directory, "reviewed-claim") as cycle:
                 self.assertEqual(digest(cycle.freeze()), digest(original))
                 self.assertEqual(cycle.journal.verify(), chain)
