@@ -13,6 +13,10 @@ from dis_oracle.pipeline import Cycle
 ROOT = Path(__file__).resolve().parents[1]
 RECEIVED = "2025-12-31T23:00:00Z"
 OUTCOME_AT = "2099-01-01T00:00:00Z"
+EXPECTED_RUNES = (
+    "Мир", "Чернобог", "Алатырь", "Радуга", "Нужда", "Крада", "Треба", "Сила",
+    "Ветер", "Берегиня", "Уд", "Леля", "Рок", "Опора", "Даждьбог", "Перун", "Есть", "Исток",
+)
 
 
 def config():
@@ -25,9 +29,9 @@ def config():
     }
 
 
-def event_manifest():
+def event_manifest(rune="Берегиня"):
     manifest = json.loads((ROOT / "examples/audited_cores/manifest.synthetic.json").read_text(encoding="utf-8"))
-    manifest["adapters"] = {"slavic": dict(config(), profile=slavic_runes.EVENT_PROFILE)}
+    manifest["adapters"] = {"slavic": dict(config(), profile=slavic_runes.EVENT_PROFILE, rune=rune)}
     manifest["event"].update(event_id="SYNTHETIC-slavic-support", question="Will the project get external support?")
     axis = manifest["event"]["axes"][0]
     axis["scenarios"] = [
@@ -39,7 +43,7 @@ def event_manifest():
 
 class SlavicRunesTests(unittest.TestCase):
     def test_author_catalogue_and_card(self):
-        self.assertEqual(len(slavic_runes.THEMES), 18)
+        self.assertEqual(set(slavic_runes.THEMES), set(EXPECTED_RUNES))
         card = audited_inputs.card("slavic", "SYNTHETIC-rune-test", config())
         self.assertEqual(card["status"], "ABSTAIN")
         self.assertEqual(card["reason"], "AUTHOR_SYMBOLIC_READING_WITHOUT_FORECAST")
@@ -89,38 +93,48 @@ class SlavicRunesTests(unittest.TestCase):
             self.assertIsNone(axis["prediction"])
             self.assertEqual(axis["comparison_coverage_percent"], 0)
 
-    def test_event_profile_accepts_a_manually_reviewed_scenario_and_freezes_it(self):
-        manifest = event_manifest()
+    def test_event_profile_replays_every_catalogue_symbol(self):
         with TemporaryDirectory() as directory:
-            with Cycle(directory, "reviewed-claim") as cycle:
-                card, = cycle.start(manifest)["cards"]
-                claim = {
-                    "claim_id": "synthetic-support-A", "type": "FORECAST",
-                    "text": "SYNTHETIC reviewer associates the theme of support with scenario A.",
-                    "source_fragment": "Защита, забота и поддержка.",
-                    "axis_id": "target", "scenario_id": "A", "polarity": "SUPPORT",
-                    "review_status": "ACCEPTED", "reviewed_by": "SYNTHETIC reviewer",
-                    "reviewed_at": card["raw_result"]["generated_at"],
-                }
-                with self.assertRaisesRegex(ContractError, "claim does not match"):
-                    cycle.review({"claims_by_core": {"slavic": [dict(claim, scenario_id="unknown")]}})
-                cycle.review({"claims_by_core": {"slavic": [claim]}})
-                original = cycle.freeze()
-                comparison = original["frozen"]["comparison"]
-                self.assertEqual(set(comparison["cores"]), set(CORES))
-                self.assertEqual(comparison["core_weight"], "0.10")
-                axis = comparison["axes"]["target"]
-                self.assertEqual(axis["prediction"], "A")
-                self.assertEqual(axis["support_percent"], {"A": 10, "B": 0})
-                self.assertEqual(axis["unfilled_percent"], 90)
-                evaluation = cycle.evaluate({
-                    "event_id": manifest["event"]["event_id"], "axis_id": "target",
-                    "scenario_id": "A", "source": "SYNTHETIC outcome", "observed_at": OUTCOME_AT,
-                }, at=OUTCOME_AT)
-                self.assertTrue(evaluation["eligible_prospective"])
-                self.assertEqual(evaluation["error"], 0)
-                chain = cycle.journal.verify()
+            for rune in EXPECTED_RUNES:
+                with self.subTest(rune=rune):
+                    manifest = event_manifest(rune)
+                    journal_dir = Path(directory) / rune
+                    run_id = "SYNTHETIC-" + rune
+                    manifest["event"]["event_id"] = run_id
+                    with Cycle(journal_dir, run_id) as cycle:
+                        card, = cycle.start(manifest)["cards"]
+                        self.assertEqual(card["status"], "OK")
+                        self.assertEqual(card["claims"], [])
+                        self.assertEqual(card["raw_result"]["rune"], rune)
+                        self.assertEqual(card["protocol_version"], slavic_runes.EVENT_PROFILE)
+                        self.assertEqual(card["interpretation"], f"{rune}. {slavic_runes.THEMES[rune]}")
+                        claim = {
+                            "claim_id": "synthetic-support-A", "type": "FORECAST",
+                            "text": "SYNTHETIC claim exercises the reviewer-selected scenario A.",
+                            "source_fragment": slavic_runes.THEMES[rune],
+                            "axis_id": "target", "scenario_id": "A", "polarity": "SUPPORT",
+                            "review_status": "ACCEPTED", "reviewed_by": "SYNTHETIC reviewer",
+                            "reviewed_at": card["raw_result"]["generated_at"],
+                        }
+                        with self.assertRaisesRegex(ContractError, "claim does not match"):
+                            cycle.review({"claims_by_core": {"slavic": [dict(claim, scenario_id="unknown")]}})
+                        cycle.review({"claims_by_core": {"slavic": [claim]}})
+                        original = cycle.freeze()
+                        comparison = original["frozen"]["comparison"]
+                        self.assertEqual(set(comparison["cores"]), set(CORES))
+                        self.assertEqual(comparison["core_weight"], "0.10")
+                        axis = comparison["axes"]["target"]
+                        self.assertEqual(axis["prediction"], "A")
+                        self.assertEqual(axis["support_percent"], {"A": 10, "B": 0})
+                        self.assertEqual(axis["unfilled_percent"], 90)
+                        evaluation = cycle.evaluate({
+                            "event_id": run_id, "axis_id": "target", "scenario_id": "A",
+                            "source": "SYNTHETIC outcome", "observed_at": OUTCOME_AT,
+                        }, at=OUTCOME_AT)
+                        self.assertTrue(evaluation["eligible_prospective"])
+                        self.assertEqual(evaluation["error"], 0)
+                        chain = cycle.journal.verify()
 
-            with Cycle(directory, "reviewed-claim") as cycle:
-                self.assertEqual(digest(cycle.freeze()), digest(original))
-                self.assertEqual(cycle.journal.verify(), chain)
+                    with Cycle(journal_dir, run_id) as cycle:
+                        self.assertEqual(digest(cycle.freeze()), digest(original))
+                        self.assertEqual(cycle.journal.verify(), chain)
