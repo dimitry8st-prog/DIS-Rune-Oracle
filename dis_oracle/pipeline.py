@@ -175,19 +175,23 @@ class Cycle:
         else:
             fixed_at = self._time(manifest, at)
             validate_manifest(manifest, fixed_at)  # all inputs before any randomness
+            manifest_hash = digest(manifest)
+            event_key = "cycle-event:" + digest(manifest["event"]["event_id"])
+            binding = {"run_id": self.run_id, "manifest_hash": manifest_hash}
+            reservation = self.journal.get(event_key)
+            if reservation is not None and reservation != binding:
+                raise JournalError("event reservation requires its original run and manifest")
             registration = {"state": "REGISTERED", "pipeline_version": VERSION,
                             "package_version": __version__, "registered_at": fixed_at,
-                            "synthetic_clock": at is not None, "manifest_hash": digest(manifest), "manifest": manifest}
+                            "synthetic_clock": at is not None, "manifest_hash": manifest_hash, "manifest": manifest}
             # Capture corpus data with registration so a restart before collection
             # cannot substitute a changed row or fill a previously unavailable row.
             if "calendar_context" in manifest:
                 registration["calendar_snapshot"] = build_context(manifest["calendar_context"], manifest["event"], fixed_at)
             if "egypt" in manifest["adapters"]:
                 registration["egypt_card"] = egypt.card(manifest["adapters"]["egypt"], manifest["event"], fixed_at)
-            # One local run per event prevents drawing several cycles and exporting only a favorite.
-            self.journal.append("cycle-event:" + digest(manifest["event"]["event_id"]),
-                                {"run_id": self.run_id, "manifest_hash": digest(manifest)})
-            self._save("registered", registration)
+            # For a legacy reservation, append_many reuses the original marker.
+            self.journal.append_many(((event_key, binding), (f"{self.prefix}:registered", registration)))
         if not self._get("collected"):
             self._collect()
         return self.status()

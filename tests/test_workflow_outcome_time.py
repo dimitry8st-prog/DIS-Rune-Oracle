@@ -82,6 +82,29 @@ class WorkflowOutcomeTimeTests(unittest.TestCase):
             self.record_outcome()
         self.assertEqual(self.workflow.verify(), chain)
 
+    def test_study_start_is_checked_at_commit(self):
+        chain = self.workflow.verify()
+        before_start = "2030-01-01T09:59:59Z"
+        times = iter([before_start, before_start, NOW])
+        self.workflow.clock = lambda: next(times)
+        with self.assertRaisesRegex(ValueError, "before its start at journal commit"):
+            self.workflow.register({
+                "study_id": "SYNTHETIC-late-register", "hypothesis": "synthetic timing",
+                "game": "hunt", "method": "frequency100-v1", "metric": "within_field_hits",
+                "control": "random", "sample_size": 1, "starts_at": NOW, "ends_at": AFTER,
+                "slots": [{"slot_id": "test", "draw": 100, "target_at": TARGET}],
+            })
+        self.assertEqual(self.workflow.verify(), chain)
+
+    def test_clock_rollback_between_forecast_and_commit_cannot_append(self):
+        self.workflow.ingest("hunt", 99, NUMBERS, "SYNTHETIC previous outcome")
+        chain = self.workflow.verify()
+        times = iter([NOW, "2030-01-01T11:00:00Z", "2030-01-01T10:59:59Z"])
+        self.workflow.clock = lambda: next(times)
+        with self.assertRaisesRegex(ValueError, "clock precedes forecast fixation"):
+            self.workflow.forecast("hunt", 100, TARGET)
+        self.assertEqual(self.workflow.verify(), chain)
+
     def test_preexisting_early_receipt_remains_excluded_after_correction(self):
         self.now = "2030-01-01T09:00:00Z"
         self.workflow.register({

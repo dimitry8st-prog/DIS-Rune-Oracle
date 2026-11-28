@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,7 @@ from dis_oracle.journal import Journal
 from dis_oracle.pipeline import Cycle
 from dis_oracle import workflow_backup
 from dis_oracle.workflow import Workflow, main
+from dis_oracle.workflow_attempts import attempt_key
 
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "examples" / "workflow" / "manifest.json"
@@ -139,6 +142,33 @@ class WorkflowRecoveryTests(unittest.TestCase):
             self.assertEqual(rune["inputs"]["choices"][:1], partial["choices"])
             self.assertEqual(rune["inputs"]["commitment"], partial["commitment"])
 
+    def test_restore_resumes_from_receipt_before_cycle_registration(self):
+        with patch.object(Cycle, "start", side_effect=OSError("synthetic interruption after receipt")):
+            with self.assertRaisesRegex(OSError, "after receipt"):
+                self.predict()
+
+        run_id = "workflow-hunt-100"
+        key = attempt_key("hunt:100")
+        with Cycle(self.cycles, run_id) as cycle:
+            receipt = cycle.journal.get(key)
+            chain = cycle.journal.verify()
+            self.assertIsNotNone(receipt)
+            self.assertIsNone(cycle._get("registered"))
+
+        self.w.backup(self.bundle)
+        restored = Workflow.restore(self.bundle, self.destination)
+        copied = restored["database"]
+        self.assertEqual(restored["journal_chains"], {self.cycles.name + "/cycle-v03.sqlite3": chain})
+        with Cycle(str(copied) + ".cycles", run_id) as cycle:
+            self.assertEqual(cycle.journal.get(key), receipt)
+            self.assertEqual(cycle.journal.verify(), chain)
+
+        with Workflow(copied) as workflow:
+            with patch.object(workflow, "_random_control", side_effect=AssertionError("control redrawn")):
+                resumed = self.predict(workflow=workflow)
+        self.assertEqual(resumed["methods"]["random"], receipt["control"])
+        self.assertEqual(resumed["methods"][receipt["baseline"]["method_id"]], receipt["baseline"])
+
     def test_changed_file_and_unsafe_manifest_reject_before_publication(self):
         standalone = self.source.parent / "standalone_runs"
         standalone.mkdir()
@@ -192,6 +222,68 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertEqual(keep.read_bytes(), b"keep")
         with self.assertRaisesRegex(ValueError, "must be new"):
             self.w.backup(self.bundle)
+
+    def test_interruption_before_backup_publication_allows_retry_at_same_path(self):
+        child = """
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from dis_oracle.workflow import Workflow
+
+with Workflow(sys.argv[1]) as workflow, patch.object(Path, "rename", lambda *_: os._exit(23)):
+    workflow.backup(sys.argv[2])
+"""
+        stopped = subprocess.run(
+            [sys.executable, "-c", child, str(self.source), str(self.bundle)],
+            cwd=TEMPLATE.parents[2], timeout=10,
+        )
+        self.assertEqual(stopped.returncode, 23)
+        self.assertFalse(self.bundle.exists())
+        backup = self.w.backup(self.bundle)
+        restored = Workflow.restore(self.bundle, self.destination)
+        self.assertEqual(backup["workflow_chain"], restored["workflow_chain"])
+        self.assertEqual(backup["manifest_hash"], restored["manifest_hash"])
+
+    def test_evidence_changes_between_copies_reject_the_entire_backup(self):
+        standalone = self.source.parent / "standalone_runs"
+        standalone.mkdir()
+        first, second = standalone / "a.json", standalone / "b.json"
+        for path in (first, second):
+            path.write_text('{"version": "before"}', encoding="utf-8")
+        copy_bytes = workflow_backup._copy_bytes
+
+        def update_between_copies(source, target):
+            if source == second:
+                for path in (first, second):
+                    path.write_text('{"version": "after"}', encoding="utf-8")
+            return copy_bytes(source, target)
+
+        with patch.object(workflow_backup, "_copy_bytes", side_effect=update_between_copies):
+            with self.assertRaisesRegex(ValueError, "symbolic source changed during backup"):
+                self.w.backup(self.bundle)
+        self.assertFalse(self.bundle.exists())
+        self.w.backup(self.bundle)
+        Workflow.restore(self.bundle, self.destination)
+        for path in (first, second):
+            relative = path.relative_to(self.source.parent)
+            self.assertEqual((self.destination / relative).read_bytes(), path.read_bytes())
+
+    def test_backup_allows_sqlite_sidecars_created_by_the_read(self):
+        standalone = self.source.parent / "standalone_runs" / "cycle" / "cycle.sqlite3"
+        journal = Journal(standalone)
+        try:
+            journal.connection.execute("PRAGMA journal_mode=WAL")
+            journal.append("synthetic", {"value": "before backup"})
+            chain = journal.verify()
+        finally:
+            journal.close()
+        self.assertFalse(Path(str(standalone) + "-wal").exists())
+        backup = self.w.backup(self.bundle)
+        restored = Workflow.restore(self.bundle, self.destination)
+        relative = standalone.relative_to(self.source.parent).as_posix()
+        self.assertEqual(backup["journal_chains"], {relative: chain})
+        self.assertEqual(restored["journal_chains"], backup["journal_chains"])
 
     def test_symlink_and_destination_inside_symbolic_tree_are_rejected(self):
         acquired = self.source.parent / "standalone_runs"

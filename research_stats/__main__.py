@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 
+from .binary import binary_report
 from .core import field_distribution, joint_distribution, total_distribution, load_json, report, simulate
 
 
@@ -16,14 +17,17 @@ def main():
     commands.add_parser("distribution")
     report_parser = commands.add_parser("report")
     report_parser.add_argument("input", type=Path)
+    binary_parser = commands.add_parser("binary-report", help="Summarize a planned binary series")
+    binary_parser.add_argument("input", type=Path)
     sim = commands.add_parser("simulate")
     sim.add_argument("--n", type=int, required=True)
     sim.add_argument("--seed", type=int, required=True)
     args = parser.parse_args()
     try:
-        if args.command == "report":
+        if args.command in ("report", "binary-report"):
             raw = args.input.read_bytes()
-            result = report(load_json(raw))
+            analysis = report if args.command == "report" else binary_report
+            result = analysis(load_json(raw))
             result["input_sha256"] = hashlib.sha256(raw).hexdigest()
         elif args.command == "simulate":
             result = simulate(args.n, args.seed)

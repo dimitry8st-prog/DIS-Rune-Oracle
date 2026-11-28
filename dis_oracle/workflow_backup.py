@@ -1,5 +1,5 @@
 """Verified local workflow snapshots and non-overwriting restoration."""
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import os
@@ -124,12 +124,28 @@ def _hold_cycles(roots):
         yield set(locks)
 
 
+def _source_versions(files, sqlite_wals, sqlite_shms):
+    versions = {}
+    for path in files:
+        if path.name == "cycle.lock" or path in sqlite_shms:
+            continue
+        info = path.stat()
+        # Opening a read-only WAL database may create its empty WAL and SHM.
+        if path in sqlite_wals and info.st_size == 0:
+            continue
+        versions[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return versions
+
+
 def _snapshot_tree(source, target, locks):
     directories, files = _inventory(source)
-    for directory in (source, *directories):
-        (target / directory.relative_to(source)).mkdir(mode=0o700)
     sqlite_sources = {path for path in files if _is_sqlite(path)}
     sqlite_sidecars = {Path(str(path) + suffix) for path in sqlite_sources for suffix in SIDECAR_SUFFIXES}
+    sqlite_wals = {Path(str(path) + "-wal") for path in sqlite_sources}
+    sqlite_shms = {Path(str(path) + "-shm") for path in sqlite_sources}
+    versions = _source_versions(files, sqlite_wals, sqlite_shms)
+    for directory in (source, *directories):
+        (target / directory.relative_to(source)).mkdir(mode=0o700)
     for path in files:
         if path.name == "cycle.lock":
             if path not in locks:
@@ -142,6 +158,11 @@ def _snapshot_tree(source, target, locks):
             _copy_sqlite(path, copied)
         else:
             _copy_bytes(path, copied)
+    current_directories, current_files = _inventory(source)
+    if (current_directories != directories
+            or _source_versions(current_files, sqlite_wals, sqlite_shms) != versions
+            or any(path.name == "cycle.lock" and path not in locks for path in current_files)):
+        raise ValueError(f"symbolic source changed during backup: {source}")
 
 
 def _private_runes(db):
@@ -290,17 +311,10 @@ def _publish_directory(stage, destination, *, empty_ok=False):
     directories, _files = _inventory(stage)
     for directory in (*reversed(directories), stage):
         _sync(directory)
-    reserved = False
-    try:
-        if not empty_ok or not destination.exists():
-            destination.mkdir(mode=0o700)
-            reserved = True
-        stage.rename(destination)
-    except BaseException:
-        if reserved:
-            with suppress(OSError):
-                destination.rmdir()
-        raise
+    # Publish the verified tree with one rename. POSIX refuses to replace a
+    # nonempty destination, including another backup published concurrently.
+    _destination(destination, empty_ok=empty_ok)
+    stage.rename(destination)
     _sync(destination.parent)
 
 

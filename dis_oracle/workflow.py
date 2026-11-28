@@ -1,7 +1,8 @@
 """Local study workflow. No networking, bets, model calls or claimed foresight.
 
-One SQLite append per operation, under BEGIN IMMEDIATE. Receipt times are local
-claims; hash chains detect edits but do not independently attest time.
+Main ledger updates use BEGIN IMMEDIATE. Symbolic work persists its inputs
+before starting so it can resume after a rollback of the main ledger.
+Local receipt times and hash chains do not independently attest time.
 """
 import argparse
 from collections import Counter
@@ -19,6 +20,8 @@ import zipfile
 from research_stats.core import fields, hits, exact_sign, load_json
 from .archive_migration import ARCHIVE_VERSION, forecast_record, join_forecasts, read_archive
 from .contracts import canonical, digest, now_iso, timestamp
+from .study_slots import planned_slots, report_planned_slots, validate_slot_plan
+from .workflow_attempts import attempt_key, read_attempts
 
 VERSION = "oracle-workflow-v1"
 GAMES = ("hunt", "four_of_twenty")
@@ -245,6 +248,11 @@ class Workflow:
             raise ValueError("local clock precedes previous ledger entry")
         if kind == "forecast" and timestamp(body["at"]) >= timestamp(payload["target_at"]):
             raise ValueError("deadline passed at journal commit")
+        if kind == "forecast" and timestamp(body["at"]) < timestamp(payload["fixed_at"]):
+            raise ValueError("local clock precedes forecast fixation at journal commit")
+        if kind == "protocol" and not (timestamp(payload["registered_at"]) <= timestamp(body["at"])
+                                       < timestamp(payload["spec"]["starts_at"])):
+            raise ValueError("study must be registered before its start at journal commit")
         if kind in ("outcome", "correction", "migration") and timestamp(body["at"]) < timestamp(payload["received_at"]):
             raise ValueError("local clock precedes outcome receipt at journal commit")
         self.db.execute("INSERT INTO workflow_events VALUES(?,?,?,?,?,?,?)",
@@ -310,6 +318,7 @@ class Workflow:
             raise ValueError("invalid sample size")
         if p.get("metric") != "within_field_hits" or p.get("control") != "random":
             raise ValueError("primary metric/control must be fixed")
+        validate_slot_plan(p)
         with self.transaction():
             state = self.state()
             if p["study_id"] in state["protocols"]:
@@ -321,6 +330,13 @@ class Workflow:
                 raise ValueError("register before study starts")
             record = {"study_id": p["study_id"], "game": p["game"], "spec": p,
                       "registered_at": self.clock(), "spec_hash": digest(p)}
+            if "slots" in p:
+                new_slots = planned_slots({p["study_id"]: record})
+                if new_slots.keys() & planned_slots(state["protocols"]).keys():
+                    raise ValueError("draw already reserved by a study slot")
+                used = state["outcomes"].keys() | state["forecasts"].keys() | state["cancellations"].keys()
+                if new_slots.keys() & (used | read_attempts(self.path).keys()):
+                    raise ValueError("study slot already has a forecast, attempt, cancellation or outcome")
             self._append("protocol", "protocol:" + p["study_id"], record)
             return record
 
@@ -328,7 +344,11 @@ class Workflow:
         key = identity(game, draw); value = normalized(value); nonempty(source)
         with self.transaction():
             state = self.state(); now = self.clock()
-            forecast = state["forecasts"].get(key, {})
+            forecast = state["forecasts"].get(key)
+            if forecast is None:
+                forecast = planned_slots(state["protocols"]).get(key)
+            if forecast is None:
+                forecast = read_attempts(self.path).get(key, {})
             previous = state["outcomes"].get(key)
             record = {"game": game, "draw": draw, "fields": value, "source": source,
                       "received_at": now, "occurred_at": occurred_at,
@@ -390,12 +410,17 @@ class Workflow:
                 raise ValueError("deadline passed")
             if any(r["game"] == game and r["draw"] >= draw for r in state["outcomes"].values()):
                 raise ValueError("target or later outcome already known")
+            slot = planned_slots(state["protocols"]).get(key)
+            if slot and (slot["study_id"] != study_id or timestamp(slot["target_at"]) != timestamp(target)):
+                raise ValueError("forecast does not match the registered study slot")
             protocol = None
             if study_id:
                 protocol = state["protocols"].get(study_id)
                 if not protocol or protocol["game"] != game:
                     raise ValueError("register matching protocol first")
                 spec = protocol["spec"]
+                if "slots" in spec and slot is None:
+                    raise ValueError("draw is not a registered study slot")
                 if spec["method"].startswith("frequency") and spec["method"] != f"frequency{frequency_window}-v1":
                     raise ValueError("frequency window does not match registered method")
                 if not timestamp(spec["starts_at"]) <= timestamp(now) < timestamp(target) <= timestamp(spec["ends_at"]):
@@ -404,16 +429,17 @@ class Workflow:
                     raise ValueError("study sample cap reached (cancelled slots also count)")
                 if spec["method"] == "lottery-rune-hash-v2" and template is None:
                     raise ValueError("rune study requires a cycle template")
-            baseline = frequency(list(state["outcomes"].values()), game, draw, now, limit=frequency_window)
+            if template is None:
+                if key in read_attempts(self.path):
+                    raise ValueError("unfinished cycle has a different template or request; no redraw")
+                baseline = self._baseline(request, state, now)
+                symbolic = {"state": "ABSTAIN", "fields": None, "reason": "NO_SYMBOLIC_INPUT"}
+                control = self._random_control()
+            else:
+                baseline, symbolic, control = self._symbolic(request, template, state, now)
+            methods = {baseline["method_id"]: baseline, "lottery-rune-hash-v2": symbolic, "random": control}
             latest_draw = max(baseline.get("draws", []), default=None)
-            gap = draw-latest_draw-1 if latest_draw is not None else None
-            if gap is None or gap > max_history_gap:
-                raise ValueError(f"stale or missing history: gap={gap}; import results or explicitly set max_history_gap")
-            methods = {baseline["method_id"]: baseline,
-                       "lottery-rune-hash-v2": {"state": "ABSTAIN", "fields": None, "reason": "NO_SYMBOLIC_INPUT"}}
-            if template is not None:
-                methods["lottery-rune-hash-v2"] = self._symbolic(game, draw, target, template)
-            methods["random"] = {"state": "PICK", "fields": [sorted(secrets.SystemRandom().sample(range(1, 21), 4)) for _ in (1, 2)]}
+            gap = draw - latest_draw - 1
             for arm in methods.values():
                 if arm["state"] == "PICK": fields(arm["fields"])
             fixed = self.clock()
@@ -428,49 +454,93 @@ class Workflow:
             self._append("forecast", "forecast:" + key, record)
             return record
 
-    def _symbolic(self, game, draw, target, template):
-        from .pipeline import Cycle
+    @staticmethod
+    def _baseline(request, state, now):
+        game, draw = request["game"], request["draw"]
+        baseline = frequency(list(state["outcomes"].values()), game, draw, now,
+                             limit=request.get("frequency_window", 100))
+        latest = max(baseline.get("draws", []), default=None)
+        gap = draw - latest - 1 if latest is not None else None
+        if gap is None or gap > request["max_history_gap"]:
+            raise ValueError(f"stale or missing history: gap={gap}; import results or explicitly set max_history_gap")
+        return baseline
+
+    @staticmethod
+    def _random_control():
+        rng = secrets.SystemRandom()
+        return {"state": "PICK", "fields": [sorted(rng.sample(range(1, 21), 4)) for _ in (1, 2)]}
+
+    def _symbolic(self, request, template, state, now):
+        from . import pipeline
         from .combination_lab import _source, _runes
         if "numeric_study" in template:
             raise ValueError("use a workflow template without a separate numeric_study")
+        game, draw, target = request["game"], request["draw"], request["target_at"]
         run = f"workflow-{game}-{draw}"
-        with Cycle(str(self.path)+".cycles", run) as cycle:
-            prior = cycle._get("registered")
-            if prior:
-                m = prior["manifest"]
-                if "workflow-template-sha256:" + digest(template) not in m["source_refs"]:
-                    raise ValueError("unfinished cycle has a different template; no redraw")
-            else:
-                m = deepcopy(template)
-                m.pop("calendar_context", None)
-                m["source_refs"].append("workflow-template-sha256:" + digest(template))
-                m["event"].update(event_id=f"{game}-{draw}", mode="forecast", cutoff_at=self.clock(),
-                                  question=f"{game} draw {draw}; user-declared target {target}")
-                if len(m["event"]["axes"]) != 1:
-                    raise ValueError("one declared axis required")
-                m["event"]["axes"][0]["deadline"] = target
-                m["adapters"]["rune"]["choices"] = [{"slot": n, "rotation": secrets.choice((0, 180))}
-                    for n in secrets.SystemRandom().sample(range(1, 26), 3)]
-                # Calendar date must follow this target, not the copied template.
-                from zoneinfo import ZoneInfo
-                local = timestamp(target).astimezone(ZoneInfo("Europe/Moscow"))
-                if "maya" in m["adapters"]:
-                    m["adapters"]["maya"].update(year=local.year, month=local.month, day=local.day)
-            cycle.start(m)
-            for attempt in range(1, 4):
+        key = attempt_key(identity(game, draw))
+        with pipeline.Cycle(str(self.path) + ".cycles", run) as cycle:
+            cycle.journal.verify()
+            attempt = cycle.journal.get(key)
+            if attempt is None:
+                prior = cycle._get("registered")
+                if prior is None and cycle.journal.get("cycle-event:" + digest(f"{game}-{draw}")):
+                    raise ValueError("UNRECOVERABLE_REGISTRATION: event marker exists without the saved manifest")
+                baseline = self._baseline(request, state, now)
+                manifest = self._symbolic_manifest(request, template, prior, now)
+                if prior is None:
+                    pipeline.validate_manifest(manifest, pipeline.now_iso())
+                attempt = {"request": request, "manifest": manifest, "baseline": baseline,
+                           "control": self._random_control()}
+                cycle.journal.append(key, attempt)
+            elif attempt["request"] != request:
+                raise ValueError("unfinished cycle has a different template or request; no redraw")
+            cycle.start(attempt["manifest"])
+            for step_number in range(1, 4):
                 card = next((c for c in cycle.status()["cards"] if c["core_id"] == "qiuqian"), None)
                 if not card or card["raw_result"].get("final_state") != "pending": break
-                cycle.step({"request_id": f"advance-{attempt}", "operation": "advance"})
+                cycle.step({"request_id": f"advance-{step_number}", "operation": "advance"})
             cycle.review({"claims_by_core": {}})
             original = cycle.freeze()
             event, cards = _source(original, timestamp(target), self.clock())
             if event["event_id"] != f"{game}-{draw}": raise ValueError("symbolic event mismatch")
             positions = _runes(cards.get("rune"))
-            if positions is None: return {"state": "ABSTAIN", "fields": None, "reason": "RUNE_UNAVAILABLE"}
-            seed = f"lottery-rune-hash-v2|target={draw}|" + ','.join(f"{p['rune_id']}:{p['final_orientation']}" for p in positions)
-            picks = [sorted(sorted(range(1, 21), key=lambda n: hashlib.sha256(f"{seed}|field={f}|number={n}".encode()).digest())[:4]) for f in (1, 2)]
-            return {"state": "PICK", "fields": picks, "seed": seed, "original_report_hash": digest(original),
-                    "cycle_run_id": run, "cycle_chain": cycle.journal.verify(), "validated_advantage": False}
+            if positions is None:
+                symbolic = {"state": "ABSTAIN", "fields": None, "reason": "RUNE_UNAVAILABLE"}
+            else:
+                seed = f"lottery-rune-hash-v2|target={draw}|" + ','.join(f"{p['rune_id']}:{p['final_orientation']}" for p in positions)
+                picks = [sorted(sorted(range(1, 21), key=lambda n: hashlib.sha256(f"{seed}|field={f}|number={n}".encode()).digest())[:4]) for f in (1, 2)]
+                symbolic = {"state": "PICK", "fields": picks, "seed": seed, "original_report_hash": digest(original),
+                            "cycle_run_id": run, "cycle_chain": cycle.journal.checkpoint(f"{cycle.prefix}:original"),
+                            "validated_advantage": False}
+            return attempt["baseline"], symbolic, attempt["control"]
+
+    @staticmethod
+    def _symbolic_manifest(request, template, prior, now):
+        from zoneinfo import ZoneInfo
+        game, draw, target = request["game"], request["draw"], request["target_at"]
+        marker = "workflow-template-sha256:" + request["template_hash"]
+        if prior:
+            manifest = prior["manifest"]
+            if marker not in manifest["source_refs"]:
+                raise ValueError("unfinished cycle has a different template; no redraw")
+            if timestamp(manifest["event"]["axes"][0]["deadline"]) != timestamp(target):
+                raise ValueError("unfinished cycle has a different target; no redraw")
+            return manifest
+        manifest = deepcopy(template)
+        manifest.pop("calendar_context", None)
+        manifest["source_refs"].append(marker)
+        manifest["event"].update(event_id=f"{game}-{draw}", mode="forecast", cutoff_at=now,
+                                 question=f"{game} draw {draw}; user-declared target {target}")
+        if len(manifest["event"]["axes"]) != 1:
+            raise ValueError("one declared axis required")
+        manifest["event"]["axes"][0]["deadline"] = target
+        rng = secrets.SystemRandom()
+        manifest["adapters"]["rune"]["choices"] = [{"slot": n, "rotation": secrets.choice((0, 180))}
+                                                   for n in rng.sample(range(1, 26), 3)]
+        local = timestamp(target).astimezone(ZoneInfo("Europe/Moscow"))
+        if "maya" in manifest["adapters"]:
+            manifest["adapters"]["maya"].update(year=local.year, month=local.month, day=local.day)
+        return manifest
 
     def migrate(self, archive):
         """Import original numeric records and retain the exact source ZIP atomically."""
@@ -482,6 +552,8 @@ class Workflow:
 
             state = self.state()
             receipt = self.clock()
+            plans = planned_slots(state["protocols"])
+            attempts = read_attempts(self.path)
             added, outcome_sources = [], {}
             for row, source in parsed.outcomes:
                 key = identity(row['game'], row['draw'])
@@ -509,7 +581,9 @@ class Workflow:
                                'source': row.get('source', source['path']), 'numeric_eligible': eligible,
                                'source_verification': 'LEGACY_DECLARATION_UNATTESTED'}
                 current = state['forecasts'].get(key)
-                if current and current['origin'] == 'LOCAL_FUTURE_UNATTESTED':
+                if current is None:
+                    current = plans.get(key) or attempts.get(key)
+                if current and current.get('origin') != 'LEGACY_UNATTESTED':
                     issue = _trial_time_issue(observation, current)
                     if issue is not None:
                         raise ValueError(f"archive outcome {key}: {_OUTCOME_TIME_ERRORS[issue]}")
@@ -520,6 +594,8 @@ class Workflow:
                 item = forecast_record(raw, source)
                 key = identity(item['game'], item['draw'])
                 old = forecasts.get(key, state['forecasts'].get(key))
+                if old is None and (key in plans or key in attempts):
+                    raise ValueError('archive cannot supply a prospective forecast for reserved draw ' + key)
                 forecasts[key] = join_forecasts(old, item, key) if old else item
             predictions = [item for key, item in forecasts.items() if key not in state['forecasts']]
             enriched = [item for key, item in forecasts.items()
@@ -531,8 +607,8 @@ class Workflow:
                 old = cancellations.get(key, state['cancellations'].get(key))
                 if old and old != row:
                     raise ValueError('archive cancellation conflict ' + key)
-                if key in state['forecasts'] and old is None:
-                    raise ValueError('archive cannot newly cancel an existing ledger forecast ' + key)
+                if old is None and (key in state['forecasts'] or key in plans or key in attempts):
+                    raise ValueError('archive cannot newly cancel an existing ledger forecast or reserved draw ' + key)
                 if key not in state['cancellations']:
                     cancellations[key] = row
 
@@ -628,13 +704,32 @@ class Workflow:
                         legacy_reconciliation.append({'game':entry['game'],'draw':entry['draw'],
                             'state':'LEGACY_SCORE_WITHOUT_SAME_NUMBER_ORIGINAL',
                             'action':'retained as legacy summary; no invented original or zero score'})
+            attempts = {key: row for key, row in read_attempts(self.path).items() if key not in s['forecasts']}
+            plans = planned_slots(s['protocols'])
+            slots, unfinished = [], []
+            if plans or attempts:
+                now = timestamp(self.clock())
+                slots = report_planned_slots(
+                    plans, now=now, forecasts=s['forecasts'], attempts=attempts,
+                    trials={identity(row['game'], row['draw']): row for row in trials},
+                    excluded={identity(row['game'], row['draw']): row for row in excluded_trials},
+                    cancellations=s['cancellations'],
+                )
+                for key, attempt in sorted(attempts.items()):
+                    if key in plans:
+                        continue
+                    reason = attempt.get('reason')
+                    if reason is None:
+                        reason = ('DEADLINE_WITHOUT_FORECAST' if timestamp(attempt['target_at']) <= now
+                                  else 'FORECAST_NOT_FIXED')
+                    unfinished.append({**attempt, 'reason': reason})
             studies = []
             for sid, protocol in s['protocols'].items():
                 method = protocol['spec']['method']
                 enrolled = [p for p in s['forecasts'].values() if p.get('study_id') == sid]
                 resolved = [t for t in trials if t.get('study_id') == sid and not t['source_conflict']]
                 paired = [t for t in resolved if t['scores'].get(method) is not None]
-                studies.append({'study_id': sid, 'method': method, 'protocol_hash': protocol['spec_hash'],
+                summary = {'study_id': sid, 'method': method, 'protocol_hash': protocol['spec_hash'],
                     'sample_size': protocol['spec']['sample_size'], 'enrolled': len(enrolled),
                     'cancelled': sum(identity(p['game'],p['draw']) in s['cancellations'] for p in enrolled),
                     'pending': sum(identity(p['game'],p['draw']) in pending for p in enrolled),
@@ -645,12 +740,19 @@ class Workflow:
                     'control_hits': sum(sum(t['scores']['random']) for t in paired),
                     'corrected_outcomes': sum(t['corrected_outcome'] for t in resolved),
                     'enrollment_closed': len(enrolled) >= protocol['spec']['sample_size'],
-                    'independent_time_attestation': False})
+                    'independent_time_attestation': False}
+                if 'slots' in protocol['spec']:
+                    study_slots = [slot for slot in slots if slot['study_id'] == sid]
+                    summary['slot_counts'] = dict(Counter(slot['status'] for slot in study_slots))
+                    summary['enrollment_closed'] = all(slot['status'] not in ('SCHEDULED', 'PENDING_FORECAST')
+                                                       for slot in study_slots)
+                studies.append(summary)
             return {'version':VERSION,'chain':self.verify(),'outcomes':len(s['outcomes']), 'forecasts':len(s['forecasts']),
                     'outcomes_by_game':dict(Counter(r['game'] for r in s['outcomes'].values())),
                     'pending':pending,'cancelled':cancelled,'trials':trials,'groups':_paired_groups(trials, s['forecasts']),
                     'excluded_trials':excluded_trials,
                     'registered_studies':list(s['protocols'].values()), 'study_summaries':studies,
+                    'study_slots':slots, 'unfinished_forecasts':unfinished,
                     'legacy_published_summaries':s['legacy_summaries'],
                     'legacy_reconciliation':legacy_reconciliation,
                     'archive_imports':s['archive_imports'], 'archive_reconciliation':archive_reconciliation,

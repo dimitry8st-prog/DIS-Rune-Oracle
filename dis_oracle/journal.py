@@ -47,28 +47,40 @@ class Journal:
         row = self.connection.execute("SELECT payload FROM entries WHERE record_key=?", (key,)).fetchone()
         return json.loads(row["payload"]) if row else None
 
+    def checkpoint(self, key):
+        """Read the recorded chain position of one key."""
+        row = self.connection.execute("SELECT seq,hash FROM entries WHERE record_key=?", (key,)).fetchone()
+        return {"records": row["seq"], "head_hash": row["hash"]} if row else None
+
     def append(self, key, payload):
-        serialized = canonical(payload)
+        return self.append_many(((key, payload),))[0]
+
+    def append_many(self, records):
+        """Persist ordered records atomically, returning each record's chain hash."""
+        serialized_records = [(key, payload, canonical(payload)) for key, payload in records]
+        hashes = []
         try:
             self.connection.execute("BEGIN IMMEDIATE")
-            self.verify()
-            row = self.connection.execute("SELECT payload,hash FROM entries WHERE record_key=?", (key,)).fetchone()
-            if row:
-                if row["payload"] != serialized:
-                    raise JournalError("record key exists with different content")
-                self.connection.commit()
-                return row["hash"]
-            row = self.connection.execute("SELECT hash FROM entries ORDER BY seq DESC LIMIT 1").fetchone()
-            previous = row["hash"] if row else "0" * 64
-            recorded = now_iso()
-            record_hash = digest({"key": key, "recorded_at": recorded,
-                                  "payload": payload, "previous_hash": previous})
-            self.connection.execute(
-                "INSERT INTO entries(record_key,recorded_at,payload,previous_hash,hash) VALUES (?,?,?,?,?)",
-                (key, recorded, serialized, previous, record_hash))
+            previous = self.verify()["head_hash"]
+            for key, payload, serialized in serialized_records:
+                row = self.connection.execute(
+                    "SELECT payload,hash FROM entries WHERE record_key=?", (key,)).fetchone()
+                if row:
+                    if row["payload"] != serialized:
+                        raise JournalError("record key exists with different content")
+                    hashes.append(row["hash"])
+                    continue
+                recorded = now_iso()
+                record_hash = digest({"key": key, "recorded_at": recorded,
+                                      "payload": payload, "previous_hash": previous})
+                self.connection.execute(
+                    "INSERT INTO entries(record_key,recorded_at,payload,previous_hash,hash) VALUES (?,?,?,?,?)",
+                    (key, recorded, serialized, previous, record_hash))
+                previous = record_hash
+                hashes.append(record_hash)
             self.connection.commit()
-            return record_hash
-        except Exception:
+            return hashes
+        except BaseException:
             self.connection.rollback()
             raise
 
