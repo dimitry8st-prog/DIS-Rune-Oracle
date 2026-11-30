@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+*.sqlite*
+private-runs/
+.pytest_cache/
+build/
+dist/
+data/calendar/cairo_calendar_prognoses.json
